@@ -21,6 +21,8 @@ pub struct Endpoint {
     pub local: bool,
     pub thinking_style: ThinkingStyle,
     pub reasoning: bool,
+    /// Whether a local model's template takes "medium" as a reasoning effort, which Qwen4's does not.
+    pub medium_effort: bool,
     pub max_tokens_field: &'static str,
     pub provider_name: String,
 }
@@ -122,7 +124,7 @@ fn openai_payload(ep: &Endpoint, req: &ChatRequest) -> Value {
             // reuse the cached prompt. Side requests keep the conversation's level and shrink only the budget.
             let mut kwargs = json!({ "enable_thinking": on, "preserve_thinking": true });
             if on {
-                kwargs["reasoning_effort"] = qwen_effort(req.thinking).into();
+                kwargs["reasoning_effort"] = qwen_effort(req.thinking, ep.medium_effort).into();
             }
             body.insert("chat_template_kwargs".into(), kwargs);
             if on {
@@ -278,10 +280,12 @@ fn partial_object(raw: &str) -> Vec<(String, Value)> {
 }
 
 /// The effort names Qwen's chat template accepts.
-fn qwen_effort(level: Thinking) -> &'static str {
+/// Qwen4's levels are low, high and xhigh, with high as its default, so medium becomes high there.
+fn qwen_effort(level: Thinking, medium: bool) -> &'static str {
     match level {
         Thinking::Off | Thinking::Low => "low",
-        Thinking::Medium => "medium",
+        Thinking::Medium if medium => "medium",
+        Thinking::Medium => "high",
         Thinking::High => "xhigh",
     }
 }

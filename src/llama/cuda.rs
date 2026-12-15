@@ -34,7 +34,7 @@ impl Gpu {
     pub fn cuda(&self) -> Option<&'static str> {
         let major = self.driver_major();
         if major >= CUDA_13_DRIVER {
-            Some("13.4")
+            Some("13.5")
         } else if major >= MIN_DRIVER {
             Some(if cfg!(windows) { "12.4" } else { "12.8" })
         } else {
@@ -42,13 +42,13 @@ impl Gpu {
         }
     }
 
-    /// The approximate download for that build, from the sizes llama.cpp published for b11193.
+    /// The approximate download for that build, from the sizes llama.cpp published for b13335.
     pub fn download_size(&self) -> u64 {
         match (self.cuda(), cfg!(windows)) {
-            (Some("13.4"), true) => 550_000_000,
-            (Some("13.4"), false) => 565_000_000,
-            (_, true) => 625_000_000,
-            (_, false) => 730_000_000,
+            (Some("13.5"), true) => 655_000_000,
+            (Some("13.5"), false) => 670_000_000,
+            (_, true) => 780_000_000,
+            (_, false) => 835_000_000,
         }
     }
 }
@@ -87,9 +87,26 @@ fn dir() -> PathBuf {
     paths::get().data.join("llama-cuda")
 }
 
-/// The CUDA build's server, when NVIDIA support is installed.
+/// The CUDA build's server, when NVIDIA support is installed and comes from the llama.cpp release Scoobert bundles.
 pub fn server() -> Option<PathBuf> {
+    installed_server().filter(|_| !outdated())
+}
+
+fn installed_server() -> Option<PathBuf> {
     Some(dir().join(paths::llama_server_name())).filter(|p| p.is_file())
+}
+
+/// Whether the installed support comes from another llama.cpp release than the one Scoobert bundles. An older
+/// server may not load models the bundled one does, such as Qwen4, so it stays unused until it is downloaded again.
+pub fn outdated() -> bool {
+    installed_server().is_some() && matches!((installed_release(), release()), (Some(installed), Some(bundled)) if installed != bundled)
+}
+
+/// The llama.cpp release the installed support was downloaded from, as `install` wrote it in CUDA.txt.
+fn installed_release() -> Option<String> {
+    let text = std::fs::read_to_string(dir().join("CUDA.txt")).ok()?;
+    let re = regex::Regex::new(r"for llama\.cpp (b\d+)").unwrap();
+    re.captures(&text).map(|c| c[1].to_string())
 }
 
 /// The CUDA version the installed support was built for.
@@ -277,7 +294,7 @@ mod tests {
     #[test]
     fn the_driver_decides_the_cuda_build() {
         let gpu = |driver: &str| Gpu { name: "NVIDIA GeForce RTX 3060".into(), driver: driver.into() };
-        assert_eq!(gpu("581.42").cuda(), Some("13.4"));
+        assert_eq!(gpu("581.42").cuda(), Some("13.5"));
         assert_eq!(gpu("552.22").cuda(), Some(if cfg!(windows) { "12.4" } else { "12.8" }));
         assert_eq!(gpu("472.12").cuda(), None);
     }
