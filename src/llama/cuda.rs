@@ -131,11 +131,11 @@ pub fn remove() -> anyhow::Result<()> {
     Ok(())
 }
 
-struct Asset {
-    name: String,
-    url: String,
-    size: u64,
-    sha256: Option<String>,
+pub(crate) struct Asset {
+    pub name: String,
+    pub url: String,
+    pub size: u64,
+    pub sha256: Option<String>,
 }
 
 /// Downloads the CUDA build and runtime that fit `gpu`, checks them, and unpacks them into the data folder,
@@ -216,7 +216,7 @@ pub async fn install(gpu: &Gpu, cancel: &CancellationToken, on_progress: impl Fn
     result
 }
 
-async fn fetch(http: &reqwest::Client, asset: &Asset, file: &Path, cancel: &CancellationToken, on_progress: impl Fn(u64)) -> anyhow::Result<()> {
+pub(crate) async fn fetch(http: &reqwest::Client, asset: &Asset, file: &Path, cancel: &CancellationToken, on_progress: impl Fn(u64)) -> anyhow::Result<()> {
     let res = http.get(&asset.url).send().await?.error_for_status()?;
     let mut out = tokio::fs::File::create(file).await?;
     let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
@@ -245,7 +245,7 @@ async fn fetch(http: &reqwest::Client, asset: &Asset, file: &Path, cancel: &Canc
 }
 
 /// Unpacks a .zip or .tar.gz with the system's tar, which Windows 10 and 11 include and which reads both.
-fn unpack(archive: &Path, out: &Path) -> anyhow::Result<()> {
+pub(crate) fn unpack(archive: &Path, out: &Path) -> anyhow::Result<()> {
     let tar = if cfg!(windows) {
         std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| "C:\\Windows".into()).join("System32").join("tar.exe")
     } else {

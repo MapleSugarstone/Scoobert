@@ -467,11 +467,14 @@ impl LlamaServer {
         if let Some(running) = proc.as_mut() {
             let alive = matches!(running.child.try_wait(), Ok(None));
             // A variant can run on another model's file with its own steering, so the arguments count too.
+            // A context size changed in Settings needs a restart, or the server stops at the old size while Scoobert plans for the new one.
+            let same_context = self.shared.lock().unwrap().model.as_ref().is_some_and(|(_, ctx)| *ctx == self.context_for(model));
             let same = running.model.path == model.path
                 && running.model.args == model.args
                 && running.gpu == gpu
                 && running.cuda == cuda.is_some()
                 && running.extras == extras
+                && same_context
                 && (running.vision || !vision);
             if alive && same {
                 if running.ready {

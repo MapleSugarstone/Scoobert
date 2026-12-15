@@ -134,6 +134,14 @@ pub struct Settings {
     pub remember_step: bool,
     /// Offers the web_search and web_read tools.
     pub web_access: bool,
+    /// Share of the context, in percent, past which a finished task is followed by a wiki step and a summary; 0 turns it off.
+    pub compact_start: u8,
+    /// Share of the context, in percent, at which a task still running is summarized.
+    pub compact_limit: u8,
+    /// A SearXNG server the user runs, searched instead of private search and DuckDuckGo.
+    pub searxng_url: String,
+    /// The user's email or web address, which private search passes to Wikipedia and the other engines that ask for one.
+    pub search_contact: String,
     pub keep_alive_minutes: u32,
     /// Loads the default model when Scoobert starts, instead of when the user starts typing.
     pub preload_model: bool,
@@ -203,6 +211,10 @@ impl Default for Settings {
             activity_log: true,
             remember_step: true,
             web_access: false,
+            compact_start: 60,
+            compact_limit: 85,
+            searxng_url: String::new(),
+            search_contact: String::new(),
             keep_alive_minutes: 30,
             preload_model: false,
             models_dir: String::new(),
