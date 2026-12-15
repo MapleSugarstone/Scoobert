@@ -1052,11 +1052,12 @@ impl Panel {
                 .style(theme::muted),
             );
         } else {
-            col = col.push(
-                text(trf("NVIDIA support runs models through CUDA on your {gpu}, which usually reads prompts much faster than the graphics support Scoobert includes.", &[("gpu", &gpu.name)]))
-                    .size(12)
-                    .style(theme::muted),
-            );
+            let offer = if cuda::outdated() {
+                tr("The NVIDIA support on this computer comes from an older llama.cpp than this version of Scoobert, which cannot load newer models such as Qwen4, so Scoobert does not use it. Download it again to update it.").to_string()
+            } else {
+                trf("NVIDIA support runs models through CUDA on your {gpu}, which usually reads prompts much faster than the graphics support Scoobert includes.", &[("gpu", &gpu.name)])
+            };
+            col = col.push(text(offer).size(12).style(theme::muted));
             col = col.push(
                 button(text(trf("Download NVIDIA support ({size})", &[("size", &gb(gpu.download_size()))])).size(12))
                     .padding([4, 10])

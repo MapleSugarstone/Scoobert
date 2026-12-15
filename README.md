@@ -184,8 +184,8 @@ cargo build --release
 
 The program looks for `llama-server` next to itself in a `llama` folder, then in the folder set in Settings, then on the `PATH`. To bundle it:
 
-- Windows: `scripts\fetch-llama.ps1` copies the build installed by `winget install ggml.llamacpp`, or downloads a release with `-Release b11193`. Then `scripts\package-windows.ps1` builds the installer with NSIS.
-- Linux: `scripts/fetch-llama.sh b11193`, then `scripts/package-linux.sh` builds the AppImage and the tarball.
+- Windows: `scripts\fetch-llama.ps1` copies the build installed by `winget install ggml.llamacpp`, or downloads a release with `-Release b13335`. Then `scripts\package-windows.ps1` builds the installer with NSIS.
+- Linux: `scripts/fetch-llama.sh b13335`, then `scripts/package-linux.sh` builds the AppImage and the tarball.
 
 Pushing a tag such as `v0.1.0` runs `.github/workflows/release.yml`, which builds the Windows installer, the portable zip, the AppImage, and the tarball, and publishes them as a GitHub release. The `repository` field in `Cargo.toml` is where Scoobert checks for newer releases.
 

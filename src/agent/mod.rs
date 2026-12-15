@@ -308,7 +308,7 @@ pub const QUEUED: &str = "<queued>The user sent this while you were working. Tak
 const INTERRUPTED: &str = "<interrupted>The user stopped your previous reply before it finished. Follow this message. Do not resume the stopped work unless this message asks you to.</interrupted>";
 
 static REASONING_LOCAL: std::sync::LazyLock<regex::Regex> =
-    std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)qwen3|qwq|deepseek-r1|thinking|gpt-oss|magistral").unwrap());
+    std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)qwen[3-9]|qwq|deepseek-r1|thinking|gpt-oss|magistral").unwrap());
 
 impl Host {
     pub fn new(settings: SharedSettings, events: mpsc::UnboundedSender<Event>) -> Arc<Host> {
@@ -474,6 +474,7 @@ impl Host {
                 local: true,
                 thinking_style: providers::ThinkingStyle::None,
                 reasoning: REASONING_LOCAL.is_match(&m.name) || REASONING_LOCAL.is_match(&m.family),
+                medium_effort: crate::llama::gguf::takes_medium_effort(&m.path),
                 max_tokens_field: "max_tokens",
                 provider_name: "llama-server".into(),
             },
@@ -485,6 +486,7 @@ impl Host {
                 local: false,
                 thinking_style: p.thinking,
                 reasoning: h.reasoning,
+                medium_effort: true,
                 max_tokens_field: p.max_tokens_field,
                 provider_name: p.name.clone(),
             },

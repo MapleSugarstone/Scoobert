@@ -453,6 +453,7 @@
   "NVIDIA support with CUDA {version} is installed. Scoobert uses it while Use the graphics card is on, from the next time a model loads.": "Piştgiriya NVIDIA ya bi CUDA {version} hatiye sazkirin. Dema ku “Karta grafîkê bi kar bîne” çalak be, Scoobert wê bi kar tîne, ji cara din a ku modelek tê barkirin pê ve.",
   "Remove NVIDIA support": "Piştgiriya NVIDIA rake",
   "NVIDIA support runs models through CUDA on your {gpu}, which usually reads prompts much faster than the graphics support Scoobert includes.": "Piştgiriya NVIDIA modelan bi CUDA li ser karta te ({gpu}) dimeşîne, ku bi gelemperî promptan ji piştgiriya grafîkê ya ku bi Scoobert re tê pir zûtir dixwîne.",
+  "The NVIDIA support on this computer comes from an older llama.cpp than this version of Scoobert, which cannot load newer models such as Qwen4, so Scoobert does not use it. Download it again to update it.": "Piştgiriya NVIDIA ya li ser vê komputerê ji llama.cpp-yek kevntir e ji vê guhertoya Scoobert, ku nikare modelên nûtir ên wek Qwen4 bar bike, ji ber vê yekê Scoobert wê bi kar nayîne. Ji bo nûkirina wê, wê dîsa daxe.",
   "Download NVIDIA support ({size})": "Piştgiriya NVIDIA daxe ({size})",
   "Build right away": "Yekser ava bike",
   "Scoobert is starting the project {name}. Should it plan first?": "Scoobert projeya {name} dest pê dike. Gelo divê ew pêşî plan bike?",
