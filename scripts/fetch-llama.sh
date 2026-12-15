@@ -2,9 +2,9 @@
 # Downloads a llama.cpp build into vendor/llama so a release can bundle it. On Linux it is the CPU build with the
 # Vulkan backend from the same release for the graphics card setting, which loads only when the system has a Vulkan
 # driver. On macOS it is the Apple Silicon build, which runs on the graphics chip through Metal.
-# Usage: scripts/fetch-llama.sh b11193
+# Usage: scripts/fetch-llama.sh b13335
 set -euo pipefail
-release="${1:?Pass a llama.cpp release, for example b11193}"
+release="${1:?Pass a llama.cpp release, for example b13335}"
 root="$(cd "$(dirname "$0")/.." && pwd)"
 out="$root/vendor/llama"
 tmp="$(mktemp -d)"

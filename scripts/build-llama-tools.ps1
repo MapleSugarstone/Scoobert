@@ -1,7 +1,7 @@
 # Builds llama.cpp's control vector tool, which the model lab's steering uses and llama.cpp's releases leave out,
 # and puts it in vendor/llama beside the server. It builds from the same release as the bundled server, with the
 # patches in scripts/llama-patches, as one static program for the processor so it needs no other llama.cpp files.
-# Usage: scripts/build-llama-tools.ps1 -Release b11193
+# Usage: scripts/build-llama-tools.ps1 -Release b13335
 param([Parameter(Mandatory)][string]$Release)
 $ErrorActionPreference = 'Stop'
 $root = Join-Path $PSScriptRoot '..'

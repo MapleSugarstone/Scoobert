@@ -453,6 +453,7 @@
   "NVIDIA support with CUDA {version} is installed. Scoobert uses it while Use the graphics card is on, from the next time a model loads.": "Tá tacaíocht NVIDIA le CUDA {version} suiteáilte. Úsáideann Scoobert í fad is atá “Úsáid an cárta grafaicí” ar siúl, ón chéad uair eile a luchtaítear samhail.",
   "Remove NVIDIA support": "Bain tacaíocht NVIDIA",
   "NVIDIA support runs models through CUDA on your {gpu}, which usually reads prompts much faster than the graphics support Scoobert includes.": "Ritheann tacaíocht NVIDIA samhlacha trí CUDA ar do {gpu}, rud a léann leideanna i bhfad níos tapa de ghnáth ná an tacaíocht ghrafaicí a thagann le Scoobert.",
+  "The NVIDIA support on this computer comes from an older llama.cpp than this version of Scoobert, which cannot load newer models such as Qwen4, so Scoobert does not use it. Download it again to update it.": "Tagann an tacaíocht NVIDIA ar an ríomhaire seo ó leagan de llama.cpp atá níos sine ná an leagan seo de Scoobert, agus ní féidir léi samhlacha níos nuaí ar nós Qwen4 a luchtú, mar sin ní úsáideann Scoobert í. Íoslódáil arís í chun í a nuashonrú.",
   "Download NVIDIA support ({size})": "Íoslódáil tacaíocht NVIDIA ({size})",
   "Build right away": "Tóg láithreach",
   "Scoobert is starting the project {name}. Should it plan first?": "Tá Scoobert ag tosú ar an tionscadal {name}. Ar chóir dó pleanáil ar dtús?",

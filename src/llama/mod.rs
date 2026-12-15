@@ -311,13 +311,14 @@ impl LlamaServer {
     /// Free memory `model` needs at `ctx`, without its image projector, which loads only for a request with an image.
     pub fn memory_needed(&self, model: &LocalModel, ctx: u32) -> u64 {
         let s = self.settings();
-        let mut weights = model.size;
+        // A table llama.cpp reads from disk as it goes, such as Qwen4's n-gram table, takes no memory.
+        let mut weights = model.size.saturating_sub(gguf::disk_resident_bytes(&model.path));
         let mut kv = ctx as u64 * gguf::kv_bytes_per_token(&model.path);
         // A draft model loads beside the model with a context of its own.
         if let Some(name) = s.speculation.get(&model.name).and_then(|v| v.strip_prefix("draft:"))
             && let Some(draft) = self.models().into_iter().find(|m| m.name == name)
         {
-            weights += draft.size;
+            weights += draft.size.saturating_sub(gguf::disk_resident_bytes(&draft.path));
             kv += ctx as u64 * gguf::kv_bytes_per_token(&draft.path);
         }
         // 8-bit values take 8.5 bits with their scales, against 16.
@@ -562,7 +563,8 @@ impl LlamaServer {
             // system reads them in as virtual memory. Everything else, such as the conversation's cache, still has to
             // fit in memory.
             let from_disk = self.settings().models_from_disk;
-            if !(from_disk && free >= need.saturating_sub(model.size) + DISK_MARGIN) {
+            let in_memory = model.size.saturating_sub(gguf::disk_resident_bytes(&model.path));
+            if !(from_disk && free >= need.saturating_sub(in_memory) + DISK_MARGIN) {
                 let args: &[(&str, &dyn std::fmt::Display)] = &[("model", &model.name), ("need", &gb(need)), ("free", &gb(free))];
                 let message = if from_disk {
                     crate::i18n::trf("{model} needs about {need} of free memory, and {free} is free. Close other apps, then send your message again.", args)

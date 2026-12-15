@@ -7,6 +7,8 @@ use std::sync::Mutex;
 
 use anyhow::{bail, ensure};
 
+use super::gguf_file::GgufFile;
+
 const HEADER_BYTES: usize = 16 * 1024 * 1024;
 pub const FALLBACK_KV_BYTES_PER_TOKEN: u64 = 65_536;
 
@@ -168,19 +170,34 @@ fn architecture_complete(meta: &HashMap<String, Value>) -> bool {
 /// Attention cache per token: attention layers x KV heads x (key + value length) x 2 bytes. Hybrid models
 /// such as Qwen3.5 have attention in only one layer of every `full_attention_interval`.
 pub fn kv_bytes_per_token(file: &Path) -> u64 {
-    static CACHE: Mutex<Option<HashMap<std::path::PathBuf, (std::time::SystemTime, u64)>>> = Mutex::new(None);
+    static CACHE: FileCache<u64> = Mutex::new(None);
+    cached(&CACHE, file, || compute_kv(file).unwrap_or(FALLBACK_KV_BYTES_PER_TOKEN))
+}
+
+/// Values read from model files, kept until the file changes.
+type FileCache<T> = Mutex<Option<HashMap<std::path::PathBuf, (std::time::SystemTime, T)>>>;
+
+fn cached<T: Copy>(cache: &FileCache<T>, file: &Path, compute: impl FnOnce() -> T) -> T {
     let modified = std::fs::metadata(file).and_then(|m| m.modified()).ok();
-    if let (Some(m), Some(map)) = (modified, CACHE.lock().unwrap().as_ref())
-        && let Some((when, bytes)) = map.get(file)
+    if let (Some(m), Some(map)) = (modified, cache.lock().unwrap().as_ref())
+        && let Some((when, value)) = map.get(file)
         && *when == m
     {
-        return *bytes;
+        return *value;
     }
-    let bytes = compute_kv(file).unwrap_or(FALLBACK_KV_BYTES_PER_TOKEN);
+    let value = compute();
     if let Some(m) = modified {
-        CACHE.lock().unwrap().get_or_insert_with(HashMap::new).insert(file.to_path_buf(), (m, bytes));
+        cache.lock().unwrap().get_or_insert_with(HashMap::new).insert(file.to_path_buf(), (m, value));
     }
-    bytes
+    value
+}
+
+/// Whether the model's chat template takes "medium" as a reasoning effort, which Qwen4's rejects with an error.
+pub fn takes_medium_effort(file: &Path) -> bool {
+    static CACHE: FileCache<bool> = Mutex::new(None);
+    cached(&CACHE, file, || {
+        chat_template(file).is_none_or(|t| !t.contains("reasoning_effort") || t.contains("'medium'") || t.contains("\"medium\""))
+    })
 }
 
 fn compute_kv(file: &Path) -> Option<u64> {
@@ -196,4 +213,78 @@ fn compute_kv(file: &Path) -> Option<u64> {
     let v = get("attention.value_length").unwrap_or(head_dim);
     let per_token = layers.div_ceil(interval) * kv_heads * (k + v) * 2;
     (per_token > 0).then_some(per_token)
+}
+
+/// llama.cpp reads a per-layer embedding table larger than this from disk as needed (`--lazy-mode auto`).
+const LAZY_TABLE_BYTES: u64 = 4 << 30;
+
+/// Bytes over every part of the model that stay on disk while it runs, such as Qwen4's 11 to 41 GB n-gram table.
+pub fn disk_resident_bytes(file: &Path) -> u64 {
+    static CACHE: FileCache<u64> = Mutex::new(None);
+    cached(&CACHE, file, || split_parts(file).iter().filter_map(|p| GgufFile::open(p).ok()).map(|g| lazy_table_bytes(&g)).sum())
+}
+
+fn lazy_table_bytes(g: &GgufFile) -> u64 {
+    (0..g.tensors.len())
+        .filter(|&i| g.tensors[i].name.starts_with("per_layer_token_embd"))
+        .map(|i| g.tensor_len(i))
+        .filter(|&len| len > LAZY_TABLE_BYTES)
+        .sum()
+}
+
+/// Every part of the model whose first part is `file`, or just `file` when the model is not split.
+fn split_parts(file: &Path) -> Vec<std::path::PathBuf> {
+    let shard = regex::Regex::new(r"(?i)^(.*)-\d{5}-of-\d{5}\.gguf$").unwrap();
+    let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let (Some(caps), Some(dir)) = (shard.captures(&name), file.parent()) else { return vec![file.to_path_buf()] };
+    let stem = format!("{}-", &caps[1]);
+    let mut parts: Vec<_> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()).is_some_and(|n| n.starts_with(&stem) && shard.is_match(&n)))
+        .collect();
+    parts.sort();
+    parts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A GGUF header with no metadata and the given BF16 tensors, without their data, which the sizes do not need.
+    fn header(path: &Path, tensors: &[(&str, [u64; 2])]) {
+        let mut b = b"GGUF".to_vec();
+        b.extend_from_slice(&3u32.to_le_bytes());
+        b.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        b.extend_from_slice(&0u64.to_le_bytes());
+        let mut offset = 0u64;
+        for (name, dims) in tensors {
+            b.extend_from_slice(&(name.len() as u64).to_le_bytes());
+            b.extend_from_slice(name.as_bytes());
+            b.extend_from_slice(&2u32.to_le_bytes());
+            dims.iter().for_each(|d| b.extend_from_slice(&d.to_le_bytes()));
+            b.extend_from_slice(&30u32.to_le_bytes());
+            b.extend_from_slice(&offset.to_le_bytes());
+            offset += (dims[0] * dims[1] * 2).div_ceil(32) * 32;
+        }
+        std::fs::write(path, b).unwrap();
+    }
+
+    #[test]
+    fn a_large_per_layer_table_in_any_part_stays_on_disk() {
+        let dir = std::env::temp_dir().join(format!("scoobert-lazy-{}", crate::util::random_hex(4)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("Model-Q4_K_S-00001-of-00002.gguf");
+        header(&first, &[("token_embd.weight", [2048, 248_320])]);
+        header(&dir.join("Model-Q4_K_S-00002-of-00002.gguf"), &[("per_layer_token_embd.weight", [128, 20_000_000])]);
+        header(&dir.join("Other-00002-of-00002.gguf"), &[("per_layer_token_embd.weight", [128, 30_000_000])]);
+        assert_eq!(disk_resident_bytes(&first), 128 * 20_000_000 * 2);
+        // llama.cpp keeps a table of 4 GiB or less in memory.
+        let small = dir.join("Small.gguf");
+        header(&small, &[("per_layer_token_embd.weight", [256, 1_000_000])]);
+        assert_eq!(disk_resident_bytes(&small), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

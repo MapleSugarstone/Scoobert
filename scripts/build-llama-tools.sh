@@ -2,9 +2,9 @@
 # Builds llama.cpp's control vector tool, which the model lab's steering uses and llama.cpp's releases leave out,
 # and puts it in vendor/llama beside the server. It builds from the same release as the bundled server, with the
 # patches in scripts/llama-patches, as one static program for the processor so it needs no other llama.cpp files.
-# Usage: scripts/build-llama-tools.sh b11193
+# Usage: scripts/build-llama-tools.sh b13335
 set -euo pipefail
-release="${1:?Pass a llama.cpp release, for example b11193}"
+release="${1:?Pass a llama.cpp release, for example b13335}"
 root="$(cd "$(dirname "$0")/.." && pwd)"
 out="$root/vendor/llama"
 [ -x "$out/llama-server" ] || { echo "vendor/llama is empty. Run scripts/fetch-llama.sh first." >&2; exit 1; }

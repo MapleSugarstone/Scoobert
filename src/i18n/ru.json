@@ -453,6 +453,7 @@
  "NVIDIA support with CUDA {version} is installed. Scoobert uses it while Use the graphics card is on, from the next time a model loads.": "Поддержка NVIDIA с CUDA {version} установлена. Scoobert использует её, пока включено «Использовать видеокарту», начиная со следующей загрузки модели.",
  "Remove NVIDIA support": "Удалить поддержку NVIDIA",
  "NVIDIA support runs models through CUDA on your {gpu}, which usually reads prompts much faster than the graphics support Scoobert includes.": "Поддержка NVIDIA запускает модели через CUDA на вашей видеокарте {gpu} и обычно читает промпты намного быстрее, чем графическая поддержка, входящая в состав Scoobert.",
+ "The NVIDIA support on this computer comes from an older llama.cpp than this version of Scoobert, which cannot load newer models such as Qwen4, so Scoobert does not use it. Download it again to update it.": "Поддержка NVIDIA на этом компьютере взята из более старой версии llama.cpp, чем эта версия Scoobert, и не может загружать новые модели, например Qwen4, поэтому Scoobert её не использует. Скачайте её снова, чтобы обновить.",
  "Download NVIDIA support ({size})": "Скачать поддержку NVIDIA ({size})",
  "Build right away": "Сразу сборка",
  "Scoobert is starting the project {name}. Should it plan first?": "Scoobert создаёт проект {name}. Сначала составить план?",
