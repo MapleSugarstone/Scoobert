@@ -963,36 +963,40 @@ impl Panel {
                     .into(),
                 None => space().width(0).into(),
             };
-            list = list.push(
-                container(
-                    row![
-                        column![
-                            text(m.label.clone()).size(14).font(fonts::ui_semibold()),
-                            text(if m.vision { trf("{size}, reads images", &[("size", &gb(m.size))]) } else { gb(m.size) }).size(12).style(theme::muted),
-                            warn,
-                        ]
-                        .spacing(2)
-                        .width(Fill),
-                        text(tr("Context")).size(12).style(theme::muted),
-                        pick_list(sizes, Some(ContextChoice(m.context)), move |c| Msg::Context(name.clone(), c))
-                            .padding([4, 8])
-                            .text_size(12)
-                            .style(theme::select)
-                            .menu_style(theme::menu),
-                        button(text(tr("System prompt")).size(12)).padding([4, 10]).style(theme::secondary).on_press(Msg::OpenPrompt(m.name.clone(), m.label.clone())),
-                        button(text(tr("Model lab")).size(12)).padding([4, 10]).style(theme::secondary).on_press(Msg::OpenLab(m.name.clone())),
-                        forget,
+            // The name, its memory and the controls each get the card's full width, so a long name and the memory line do not squeeze into a narrow column beside the buttons.
+            let mut card = column![
+                row![
+                    column![
+                        text(m.label.clone()).size(14).font(fonts::ui_semibold()),
+                        text(if m.vision { trf("{size}, reads images", &[("size", &gb(m.size))]) } else { gb(m.size) }).size(12).style(theme::muted),
                     ]
-                    .spacing(10)
-                    .align_y(Alignment::Center),
-                )
-                .padding(12)
-                .style(theme::card),
-            );
+                    .spacing(2)
+                    .width(Fill),
+                    forget,
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                warn,
+                row![
+                    text(tr("Context")).size(12).style(theme::muted),
+                    pick_list(sizes, Some(ContextChoice(m.context)), move |c| Msg::Context(name.clone(), c))
+                        .padding([4, 8])
+                        .text_size(12)
+                        .style(theme::select)
+                        .menu_style(theme::menu),
+                    button(text(tr("System prompt")).size(12)).padding([4, 10]).style(theme::secondary).on_press(Msg::OpenPrompt(m.name.clone(), m.label.clone())),
+                    button(text(tr("Model lab")).size(12)).padding([4, 10]).style(theme::secondary).on_press(Msg::OpenLab(m.name.clone())),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(8);
             if m.learnable {
-                list = list.push(predict_row(m, s, ctx.models));
-                list = list.push(self.learning_row(m, s));
+                card = card.push(rule::horizontal(1).style(theme::divider));
+                card = card.push(predict_row(m, s, ctx.models));
+                card = card.push(self.learning_row(m, s));
             }
+            list = list.push(container(card).padding(12).style(theme::card));
         }
         if installed.is_empty() {
             list = list.push(text(tr("No models yet. Download one below.")).size(13).style(theme::muted));
@@ -1441,7 +1445,7 @@ impl Panel {
         } else {
             tr("Applying unloads the model for several minutes while Scoobert compares the good replies with the bad ones. It changes the model's tone and style, not what it knows.").to_string()
         };
-        container(column![line, text(help).size(12).style(theme::muted)].spacing(4)).padding(iced::Padding { top: 0.0, right: 12.0, bottom: 4.0, left: 24.0 }).into()
+        column![line, text(help).size(12).style(theme::muted)].spacing(4).into()
     }
 
     /// Reads how many ratings each local model has, for its learning row.
@@ -1483,11 +1487,11 @@ fn predict_row<'a>(m: &ModelOption, s: &crate::store::Settings, models: &[ModelO
     let line = row![
         text(tr("Predict ahead")).size(13),
         pick_list(choices, selected, move |c| Msg::Predict(name.clone(), c)).padding([4, 8]).text_size(12).style(theme::select).menu_style(theme::menu),
-        text(tr("The model checks several predicted words in one step and keeps the ones it agrees with, so it writes faster without changing what it writes.")).size(12).style(theme::muted).width(Fill),
     ]
     .spacing(10)
     .align_y(Alignment::Center);
-    container(line).padding(iced::Padding { top: 0.0, right: 12.0, bottom: 0.0, left: 24.0 }).into()
+    let help = text(tr("The model checks several predicted words in one step and keeps the ones it agrees with, so it writes faster without changing what it writes.")).size(12).style(theme::muted);
+    column![line, help].spacing(4).into()
 }
 
 /// How strongly a model leans toward what it learned from ratings.

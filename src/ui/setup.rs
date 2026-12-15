@@ -191,16 +191,16 @@ impl Setup {
         self.download = Some(Download { job: job.clone(), progress: None, cancel: cancel.clone() });
         self.error = None;
         self.choices = None;
-        let (spec, projector, revision) = match &job {
-            Job::Catalog(i) => (CATALOG[*i].spec.to_string(), CATALOG[*i].projector, CATALOG[*i].revision),
-            Job::Custom(spec) => (spec.clone(), true, "main"),
+        let (spec, projector, revision, last_part) = match &job {
+            Job::Catalog(i) => (CATALOG[*i].spec.to_string(), CATALOG[*i].projector, CATALOG[*i].revision, CATALOG[*i].last_part),
+            Job::Custom(spec) => (spec.clone(), true, "main", None),
         };
         let stream = iced::stream::channel(64, async move |mut out: iced::futures::channel::mpsc::Sender<DownloadEvent>| {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Progress>();
             let dir = host.llama.models_dir();
             let http = host.http().clone();
             let job = tokio::spawn(async move {
-                crate::llama::download::download(&http, &dir, &spec, projector, revision, &cancel, |p| {
+                crate::llama::download::download(&http, &dir, &spec, projector, revision, last_part, &cancel, |p| {
                     let _ = tx.send(p);
                 })
                 .await
