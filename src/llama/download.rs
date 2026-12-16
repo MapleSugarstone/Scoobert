@@ -21,7 +21,7 @@ pub struct Progress {
     pub total: u64,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 struct TreeEntry {
     #[serde(rename = "type")]
     kind: String,
@@ -29,9 +29,12 @@ struct TreeEntry {
     #[serde(default)]
     size: u64,
     lfs: Option<Lfs>,
+    /// The name the file is saved under in place of its own, such as a shared last part named after the model.
+    #[serde(skip)]
+    saved_as: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone)]
 struct Lfs {
     oid: String,
 }
@@ -99,12 +102,15 @@ fn quant_label(stem: &str) -> String {
 /// Downloads a model from Hugging Face into its own folder under `models_dir`, with the image projector when
 /// `projector` is true. `revision` pins a repository commit unless the address names another. Without a number
 /// format the download takes the repository's only one, and otherwise fails with `ChooseSize`.
+/// `last_part` names a file the repository shares between its sizes as their last part, saved under the model's part name.
+#[allow(clippy::too_many_arguments)]
 pub async fn download(
     http: &reqwest::Client,
     models_dir: &Path,
     spec: &str,
     projector: bool,
     revision: &str,
+    last_part: Option<&str>,
     cancel: &CancellationToken,
     on_progress: impl Fn(Progress),
 ) -> anyhow::Result<PathBuf> {
@@ -161,6 +167,15 @@ pub async fn download(
     };
     let mut weights = groups[*stem].clone();
     weights.sort_by(|a, b| a.path.cmp(&b.path));
+    let shared = match last_part {
+        Some(path) => {
+            let file = files.iter().find(|f| f.path == path).with_context(|| format!("{repo} has no file {path}."))?;
+            let name = last_part_name(&base(&weights[0].path)).with_context(|| format!("{path} cannot be the last part of a model that is not split."))?;
+            Some(TreeEntry { saved_as: Some(name), ..file.clone() })
+        }
+        None => None,
+    };
+    weights.extend(shared.as_ref());
     let proj = if projector {
         files
             .iter()
@@ -207,6 +222,12 @@ fn base(p: &str) -> String {
     p.rsplit('/').next().unwrap_or(p).to_string()
 }
 
+/// The name of a split model's last part from its first part's name, as Model-00002-of-00002.gguf from Model-00001-of-00002.gguf.
+fn last_part_name(first: &str) -> Option<String> {
+    let caps = regex::Regex::new(r"(?i)^(.*)-\d{5}-of-(\d{5})\.gguf$").unwrap().captures(first)?;
+    Some(format!("{}-{}-of-{}.gguf", &caps[1], &caps[2], &caps[2]))
+}
+
 /// The GGUF files in a Hugging Face repository.
 async fn list_ggufs(http: &reqwest::Client, repo: &str, revision: &str) -> anyhow::Result<Vec<TreeEntry>> {
     let url = format!("https://huggingface.co/api/models/{repo}/tree/{revision}?recursive=true");
@@ -232,7 +253,7 @@ async fn fetch(
     let mut done = 0u64;
 
     for f in queue.iter().copied() {
-        let name = base(&f.path);
+        let name = f.saved_as.clone().unwrap_or_else(|| base(&f.path));
         let target = folder.join(&name);
         if tokio::fs::metadata(&target).await.map(|m| m.len() == f.size).unwrap_or(false) {
             done += f.size;
@@ -307,6 +328,13 @@ async fn fetch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_a_shared_last_part_after_the_model() {
+        assert_eq!(last_part_name("Qwen4-35B-A3B-GSQ-RCO-Q4_K_S-00001-of-00002.gguf").as_deref(), Some("Qwen4-35B-A3B-GSQ-RCO-Q4_K_S-00002-of-00002.gguf"));
+        assert_eq!(last_part_name("Big-00001-of-00004.gguf").as_deref(), Some("Big-00004-of-00004.gguf"));
+        assert_eq!(last_part_name("Qwen3.5-9B-Q4_K_M.gguf"), None);
+    }
 
     #[test]
     fn reads_every_form_of_a_model_address() {

@@ -1,5 +1,4 @@
-//! Web search and page reading for research, with no account or key: search results come from DuckDuckGo's plain
-//! HTML page, and pages are turned into plain text here.
+//! Web search through SearXNG or DuckDuckGo's plain HTML page, and page reading as plain text, with no account or key.
 
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -39,23 +38,72 @@ fn client() -> reqwest::Client {
         .unwrap_or_default()
 }
 
-/// Searches DuckDuckGo.
-pub async fn search(query: &str) -> anyhow::Result<Vec<SearchResult>> {
+/// Searches the user's SearXNG server or Scoobert's private search when there is one, and DuckDuckGo otherwise or when that fails.
+pub async fn search(query: &str, server: &str, contact: &str) -> anyhow::Result<Vec<SearchResult>> {
     let query = query.trim();
     if query.is_empty() {
         bail!("web_search needs a query.");
     }
     let http = client();
+    let base = if !server.trim().is_empty() {
+        Some(Ok(server.trim().to_string()))
+    } else if super::searxng::installed() {
+        Some(super::searxng::address(contact).await)
+    } else {
+        None
+    };
+    let mut searx_error = None;
+    if let Some(base) = base {
+        match base {
+            Ok(base) => match searxng(&http, &base, query).await {
+                Ok(r) if !r.is_empty() => return Ok(r),
+                Ok(_) => searx_error = Some("it found nothing".to_string()),
+                Err(e) => searx_error = Some(format!("{e:#}")),
+            },
+            Err(e) => searx_error = Some(format!("{e:#}")),
+        }
+    }
     // The lite page is a second copy of the same results, for when the main page asks for a human check.
     let result = match duckduckgo(&http, "https://html.duckduckgo.com/html/", query).await {
         Ok(r) if !r.is_empty() => Ok(r),
         _ => duckduckgo(&http, "https://lite.duckduckgo.com/lite/", query).await,
     };
-    match result {
-        Ok(r) if !r.is_empty() => Ok(r),
-        Ok(_) => bail!("The search found nothing. Try other words."),
-        Err(e) => bail!("The search did not work ({e:#}). Wait a minute and try again, or read a page you know the address of."),
+    match (result, searx_error) {
+        (Ok(r), _) if !r.is_empty() => Ok(r),
+        (Ok(_), None) => bail!("The search found nothing. Try other words."),
+        (Ok(_), Some(s)) => bail!("The search found nothing. SearXNG: {s}. Try other words."),
+        (Err(e), Some(s)) => bail!("The search did not work. SearXNG: {s}. DuckDuckGo: {e:#}. Read a page you know the address of instead."),
+        (Err(e), None) if format!("{e:#}").contains("human check") => bail!(
+            "DuckDuckGo asked for a human check, so it is blocking searches from this computer for now. Read a page you know the address of instead. Private search in Scoobert's settings avoids this."
+        ),
+        (Err(e), None) => bail!("The search did not work ({e:#}). Wait a minute and try again, or read a page you know the address of."),
     }
+}
+
+/// Results from a SearXNG server's JSON format, which its settings must turn on.
+async fn searxng(http: &reqwest::Client, base: &str, query: &str) -> anyhow::Result<Vec<SearchResult>> {
+    let url = reqwest::Url::parse_with_params(&format!("{}/search", base.trim_end_matches('/')), &[("q", query), ("format", "json")])?;
+    let res = http.get(url).header("Accept", "application/json").send().await?;
+    let status = res.status();
+    if status == reqwest::StatusCode::FORBIDDEN {
+        bail!("{base} refused JSON results, which its settings must turn on under search: formats");
+    }
+    if !status.is_success() {
+        bail!("{base} returned {status}");
+    }
+    let body: serde_json::Value = res.json().await.with_context(|| format!("{base} did not answer in JSON"))?;
+    Ok(searxng_results(&body))
+}
+
+fn searxng_results(body: &serde_json::Value) -> Vec<SearchResult> {
+    let results = body["results"].as_array().into_iter().flatten();
+    results
+        .filter_map(|r| {
+            let url = r["url"].as_str().filter(|u| u.starts_with("http"))?.to_string();
+            Some(SearchResult { title: inline_text(r["title"].as_str().unwrap_or_default()), url, snippet: inline_text(r["content"].as_str().unwrap_or_default()) })
+        })
+        .take(MAX_RESULTS)
+        .collect()
 }
 
 async fn fetch_text(req: reqwest::RequestBuilder) -> anyhow::Result<String> {
@@ -556,6 +604,19 @@ mod tests {
             assert!(check_address(&reqwest::Url::parse(bad).unwrap()).is_err(), "{bad}");
         }
         assert!(check_address(&reqwest::Url::parse("https://example.com/").unwrap()).is_ok());
+    }
+
+    #[test]
+    fn reads_searxng_json_results() {
+        let body = serde_json::json!({ "results": [
+            { "title": "Hero&#39;s journey", "url": "https://en.wikipedia.org/wiki/Hero%27s_journey", "content": "The <b>monomyth</b> has 17 stages." },
+            { "title": "No address", "content": "skipped" },
+            { "title": "Local file", "url": "file:///etc/passwd", "content": "skipped" },
+        ]});
+        let results = searxng_results(&body);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].title, "Hero's journey");
+        assert_eq!(results[0].snippet, "The monomyth has 17 stages.");
     }
 
     #[test]

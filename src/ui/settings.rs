@@ -14,6 +14,7 @@ use super::setup::{self, Download, Job};
 use super::theme;
 use crate::agent::prompt::DEFAULT_PROMPT;
 use crate::agent::providers::{self, Provider};
+use crate::agent::searxng;
 use crate::agent::{Host, ModelOption};
 use crate::i18n::{tr, trf};
 use crate::llama::catalog::{CATALOG, memory_needed};
@@ -65,6 +66,19 @@ impl std::fmt::Display for ContextChoice {
     }
 }
 
+/// A share of the context for the summary settings, where 0 is off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Share(pub u8);
+
+impl std::fmt::Display for Share {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0 == 0 { f.write_str(tr("Off")) } else { write!(f, "{}%", self.0) }
+    }
+}
+
+const START_SHARES: [Share; 6] = [Share(0), Share(40), Share(50), Share(60), Share(70), Share(80)];
+const LIMIT_SHARES: [Share; 5] = [Share(70), Share(80), Share(85), Share(90), Share(95)];
+
 pub enum Effect {
     None,
     Saved,
@@ -110,6 +124,12 @@ pub struct Panel {
     cuda_progress: Option<(u64, u64)>,
     cuda_cancel: Option<CancellationToken>,
     cuda_error: Option<String>,
+    /// Steps of the private search install done so far, while it installs.
+    search_progress: Option<u32>,
+    search_cancel: Option<CancellationToken>,
+    search_error: Option<String>,
+    searxng_url: String,
+    search_contact: String,
     /// Ratings and learning for each local model, read when the panel opens and after each change.
     learned: std::collections::HashMap<String, crate::llama::learn::Summary>,
     learn_run: Option<LearnRun>,
@@ -133,6 +153,8 @@ pub enum Msg {
     CommitNotesFolder,
     ActivityLog(bool),
     RememberStep(bool),
+    CompactStart(Share),
+    CompactLimit(Share),
     WebAccess(bool),
     KeepAlive(KeepAlive),
     PreloadModel(bool),
@@ -188,6 +210,14 @@ pub enum Msg {
     CudaDone(Result<(), String>),
     CudaCancel,
     CudaRemove,
+    SearchInstall,
+    SearchProgress(u32),
+    SearchDone(Result<(), String>),
+    SearchCancel,
+    SearchRemove,
+    SearxngUrl(String),
+    CommitSearxngUrl,
+    SearchContact(String),
     /// Opens the system prompt page for a model, by name or reference, with the label to show.
     OpenPrompt(String, String),
     PromptEdit(text_editor::Action),
@@ -228,6 +258,11 @@ impl Panel {
             cuda_progress: None,
             cuda_cancel: None,
             cuda_error: None,
+            search_progress: None,
+            search_cancel: None,
+            search_error: None,
+            searxng_url: settings.searxng_url.clone(),
+            search_contact: settings.search_contact.clone(),
             learned: std::collections::HashMap::new(),
             learn_run: None,
         }
@@ -290,6 +325,14 @@ impl Panel {
             }
             Msg::RememberStep(on) => {
                 s.remember_step = on;
+                return (Task::none(), Effect::Saved);
+            }
+            Msg::CompactStart(share) => {
+                s.compact_start = share.0;
+                return (Task::none(), Effect::Saved);
+            }
+            Msg::CompactLimit(share) => {
+                s.compact_limit = share.0;
                 return (Task::none(), Effect::Saved);
             }
             Msg::WebAccess(on) => {
@@ -392,6 +435,67 @@ impl Panel {
             }
             Msg::KeepAlive(k) => {
                 s.keep_alive_minutes = k.0;
+                return (Task::none(), Effect::Saved);
+            }
+            Msg::SearchInstall => {
+                let stop = CancellationToken::new();
+                self.search_cancel = Some(stop.clone());
+                self.search_progress = Some(0);
+                self.search_error = None;
+                let stream = iced::stream::channel(8, async move |mut out: iced::futures::channel::mpsc::Sender<Message>| {
+                    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
+                    let job = tokio::spawn(async move { searxng::install(&stop, move |step| {
+                        let _ = tx.send(step);
+                    })
+                    .await });
+                    let mut job = std::pin::pin!(job);
+                    let result = loop {
+                        tokio::select! {
+                            Some(step) = rx.recv() => {
+                                let _ = iced::futures::SinkExt::send(&mut out, Message::Settings(Msg::SearchProgress(step))).await;
+                            }
+                            r = &mut job => break r,
+                        }
+                    };
+                    let result = match result {
+                        Ok(r) => r.map_err(|e| if crate::util::is_cancelled(&e) { String::new() } else { format!("{e:#}") }),
+                        Err(e) => Err(e.to_string()),
+                    };
+                    let _ = iced::futures::SinkExt::send(&mut out, Message::Settings(Msg::SearchDone(result))).await;
+                });
+                return (Task::run(stream, std::convert::identity), Effect::None);
+            }
+            Msg::SearchProgress(step) => self.search_progress = Some(step),
+            Msg::SearchDone(result) => {
+                self.search_progress = None;
+                self.search_cancel = None;
+                self.search_error = result.err().filter(|e| !e.is_empty());
+            }
+            Msg::SearchCancel => {
+                if let Some(stop) = &self.search_cancel {
+                    stop.cancel();
+                }
+            }
+            Msg::SearchRemove => {
+                return (
+                    Task::perform(
+                        async {
+                            searxng::stop().await;
+                            searxng::remove().map_err(|e| format!("{e:#}"))
+                        },
+                        |r| Message::Settings(Msg::SearchDone(r)),
+                    ),
+                    Effect::None,
+                );
+            }
+            Msg::SearchContact(v) => {
+                s.search_contact = v.trim().to_string();
+                self.search_contact = v;
+                return (Task::none(), Effect::Saved);
+            }
+            Msg::SearxngUrl(v) => self.searxng_url = v,
+            Msg::CommitSearxngUrl => {
+                s.searxng_url = self.searxng_url.trim().to_string();
                 return (Task::none(), Effect::Saved);
             }
             Msg::ModelsDir(v) => self.models_dir = v,
@@ -805,12 +909,23 @@ impl Panel {
                 s.remember_step,
                 Msg::RememberStep
             ),
+            field(
+                tr("Write the wiki and summarize after a task past"),
+                Some(tr("When a finished task leaves the conversation past this share of the model's context, the model records its work in the project's notes, and then older messages are summarized, so the next message starts with room.")),
+                pick_list(START_SHARES, Some(Share(s.compact_start)), Msg::CompactStart).padding([5, 10]).text_size(13).style(theme::select).menu_style(theme::menu).into(),
+            ),
+            field(
+                tr("Summarize during a task at"),
+                Some(tr("A task that fills this much of the context before it finishes has its older messages summarized without waiting for it to end.")),
+                pick_list(LIMIT_SHARES, Some(Share(s.compact_limit)), Msg::CompactLimit).padding([5, 10]).text_size(13).style(theme::select).menu_style(theme::menu).into(),
+            ),
             switch_row(
                 tr("Let Scoobert search the web with DuckDuckGo"),
                 tr("Off until you turn it on. When you ask it to research something, it searches DuckDuckGo and reads pages. Searches and page addresses leave your computer, even with a local model."),
                 s.web_access,
                 Msg::WebAccess
             ),
+            self.private_search(s.web_access),
             version(),
             removal(),
         ]
@@ -848,36 +963,40 @@ impl Panel {
                     .into(),
                 None => space().width(0).into(),
             };
-            list = list.push(
-                container(
-                    row![
-                        column![
-                            text(m.label.clone()).size(14).font(fonts::ui_semibold()),
-                            text(if m.vision { trf("{size}, reads images", &[("size", &gb(m.size))]) } else { gb(m.size) }).size(12).style(theme::muted),
-                            warn,
-                        ]
-                        .spacing(2)
-                        .width(Fill),
-                        text(tr("Context")).size(12).style(theme::muted),
-                        pick_list(sizes, Some(ContextChoice(m.context)), move |c| Msg::Context(name.clone(), c))
-                            .padding([4, 8])
-                            .text_size(12)
-                            .style(theme::select)
-                            .menu_style(theme::menu),
-                        button(text(tr("System prompt")).size(12)).padding([4, 10]).style(theme::secondary).on_press(Msg::OpenPrompt(m.name.clone(), m.label.clone())),
-                        button(text(tr("Model lab")).size(12)).padding([4, 10]).style(theme::secondary).on_press(Msg::OpenLab(m.name.clone())),
-                        forget,
+            // The name, its memory and the controls each get the card's full width, so a long name and the memory line do not squeeze into a narrow column beside the buttons.
+            let mut card = column![
+                row![
+                    column![
+                        text(m.label.clone()).size(14).font(fonts::ui_semibold()),
+                        text(if m.vision { trf("{size}, reads images", &[("size", &gb(m.size))]) } else { gb(m.size) }).size(12).style(theme::muted),
                     ]
-                    .spacing(10)
-                    .align_y(Alignment::Center),
-                )
-                .padding(12)
-                .style(theme::card),
-            );
+                    .spacing(2)
+                    .width(Fill),
+                    forget,
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+                warn,
+                row![
+                    text(tr("Context")).size(12).style(theme::muted),
+                    pick_list(sizes, Some(ContextChoice(m.context)), move |c| Msg::Context(name.clone(), c))
+                        .padding([4, 8])
+                        .text_size(12)
+                        .style(theme::select)
+                        .menu_style(theme::menu),
+                    button(text(tr("System prompt")).size(12)).padding([4, 10]).style(theme::secondary).on_press(Msg::OpenPrompt(m.name.clone(), m.label.clone())),
+                    button(text(tr("Model lab")).size(12)).padding([4, 10]).style(theme::secondary).on_press(Msg::OpenLab(m.name.clone())),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(8);
             if m.learnable {
-                list = list.push(predict_row(m, s, ctx.models));
-                list = list.push(self.learning_row(m, s));
+                card = card.push(rule::horizontal(1).style(theme::divider));
+                card = card.push(predict_row(m, s, ctx.models));
+                card = card.push(self.learning_row(m, s));
             }
+            list = list.push(container(card).padding(12).style(theme::card));
         }
         if installed.is_empty() {
             list = list.push(text(tr("No models yet. Download one below.")).size(13).style(theme::muted));
@@ -1019,6 +1138,66 @@ impl Panel {
         ]
         .spacing(14)
         .into()
+    }
+
+    /// Private search while web search is on: the offer to install it, its progress, or that it is installed, and the user's own server.
+    fn private_search(&self, web: bool) -> Element<'_, Msg> {
+        if !web {
+            return space().into();
+        }
+        let mut col = Column::new().spacing(10);
+        if searxng::supported() {
+            let control: Element<'_, Msg> = if searxng::installed() {
+                button(text(tr("Remove private search")).size(12)).padding([4, 10]).style(theme::secondary).on_press(Msg::SearchRemove).into()
+            } else if let Some(step) = self.search_progress {
+                row![
+                    progress_bar(0.0..=searxng::STEPS as f32, step as f32).girth(6).style(theme::meter).length(120),
+                    button(text(tr("Stop")).size(12)).padding([4, 10]).style(theme::secondary).on_press(Msg::SearchCancel),
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center)
+                .into()
+            } else {
+                button(text(trf("Install private search ({size})", &[("size", &gb(searxng::DOWNLOAD_BYTES))])).size(12))
+                    .padding([4, 10])
+                    .style(theme::secondary)
+                    .on_press_maybe(searxng::contact_url(&self.search_contact).map(|_| Msg::SearchInstall))
+                    .into()
+            };
+            let help = if searxng::installed() {
+                tr("Installed. Scoobert searches with SearXNG on this computer, starting it when it first searches, and falls back to DuckDuckGo.")
+            } else {
+                tr("Runs SearXNG on this computer, which asks many search engines at once, so searches keep working when DuckDuckGo asks for a human check. It installs with its own copy of Python.")
+            };
+            col = col.push(field(tr("Private search"), Some(help), control));
+            col = col.push(field(
+                tr("Your contact for search engines"),
+                Some(tr("An email or web address where you can be reached. Private search sends it to Wikipedia and Wikidata, which ask automated searches for one, and does not install or run without it.")),
+                text_input("you@example.com", &self.search_contact)
+                    .on_input(Msg::SearchContact)
+                    .size(13)
+                    .padding([6, 10])
+                    .width(220)
+                    .style(theme::input)
+                    .into(),
+            ));
+            if let Some(e) = &self.search_error {
+                col = col.push(text(e.clone()).size(12).style(theme::warn_text));
+            }
+        }
+        col = col.push(field(
+            tr("Your own SearXNG server"),
+            Some(tr("A SearXNG address with JSON results turned on. Scoobert searches it in place of private search and DuckDuckGo.")),
+            text_input("http://127.0.0.1:8888", &self.searxng_url)
+                .on_input(Msg::SearxngUrl)
+                .on_submit(Msg::CommitSearxngUrl)
+                .size(13)
+                .padding([6, 10])
+                .width(220)
+                .style(theme::input)
+                .into(),
+        ));
+        col.into()
     }
 
     /// NVIDIA support for a computer with an NVIDIA card: the offer to download it, its progress, or what is installed.
@@ -1266,7 +1445,7 @@ impl Panel {
         } else {
             tr("Applying unloads the model for several minutes while Scoobert compares the good replies with the bad ones. It changes the model's tone and style, not what it knows.").to_string()
         };
-        container(column![line, text(help).size(12).style(theme::muted)].spacing(4)).padding(iced::Padding { top: 0.0, right: 12.0, bottom: 4.0, left: 24.0 }).into()
+        column![line, text(help).size(12).style(theme::muted)].spacing(4).into()
     }
 
     /// Reads how many ratings each local model has, for its learning row.
@@ -1308,11 +1487,11 @@ fn predict_row<'a>(m: &ModelOption, s: &crate::store::Settings, models: &[ModelO
     let line = row![
         text(tr("Predict ahead")).size(13),
         pick_list(choices, selected, move |c| Msg::Predict(name.clone(), c)).padding([4, 8]).text_size(12).style(theme::select).menu_style(theme::menu),
-        text(tr("The model checks several predicted words in one step and keeps the ones it agrees with, so it writes faster without changing what it writes.")).size(12).style(theme::muted).width(Fill),
     ]
     .spacing(10)
     .align_y(Alignment::Center);
-    container(line).padding(iced::Padding { top: 0.0, right: 12.0, bottom: 0.0, left: 24.0 }).into()
+    let help = text(tr("The model checks several predicted words in one step and keeps the ones it agrees with, so it writes faster without changing what it writes.")).size(12).style(theme::muted);
+    column![line, help].spacing(4).into()
 }
 
 /// How strongly a model leans toward what it learned from ratings.

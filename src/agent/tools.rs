@@ -323,6 +323,10 @@ pub struct Limits {
     pub notes: Option<PathBuf>,
     /// Whether the user turned on web search.
     pub web: bool,
+    /// The user's own SearXNG server for web search, or empty.
+    pub search_server: String,
+    /// The contact private search passes to the engines that ask for one, or empty.
+    pub search_contact: String,
     /// Where each file's previous version is kept before a change, so a rewind can undo it.
     pub checkpoints: Option<PathBuf>,
     pub jobs: Option<Arc<super::jobs::Jobs>>,
@@ -331,7 +335,7 @@ pub struct Limits {
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { unattended: false, isolation: Isolation::Refuse, max_output: MAX_BYTES, notes: None, web: false, checkpoints: None, jobs: None, browser: None }
+        Limits { unattended: false, isolation: Isolation::Refuse, max_output: MAX_BYTES, notes: None, web: false, search_server: String::new(), search_contact: String::new(), checkpoints: None, jobs: None, browser: None }
     }
 }
 
@@ -352,7 +356,7 @@ pub async fn run(
         "write" => write(call, cwd, limits).await,
         "move" => move_file(call, cwd, limits).await,
         "bash" | "powershell" => command(call, cwd, shell, limits, cancel, on_output).await,
-        "web_search" if limits.web => match super::web::search(arg(call, &["query", "q"]).unwrap_or_default()).await {
+        "web_search" if limits.web => match super::web::search(arg(call, &["query", "q"]).unwrap_or_default(), &limits.search_server, &limits.search_contact).await {
             Ok(results) => Ok(Outcome::ok(super::web::format_results(arg(call, &["query", "q"]).unwrap_or_default(), &results))),
             Err(e) => Err(format!("{e:#}")),
         },

@@ -8,6 +8,7 @@ pub mod memory;
 pub mod prompt;
 pub mod providers;
 pub mod sandbox;
+pub mod searxng;
 pub mod stream;
 pub mod tools;
 pub mod web;
@@ -237,7 +238,7 @@ enum Verdict {
     Deny(String),
 }
 
-const SUMMARY_PROMPT: &str = "Context step. The conversation is too long for the model's context, so older messages will be replaced by your summary and only the most recent ones stay. Start with one line that begins with Title: and names the whole task in three to six words. Then write what you need to continue the work without the older ones, as short bullet points under these headings, in this order: ## Goal, ## Next, ## Open problems, ## Decisions (with reasons), ## Done (files changed and why, with exact paths). Keep the whole summary under 400 words. Reply in plain text without tools.";
+const SUMMARY_PROMPT: &str = "Context step. The conversation is too long for the model's context, so older messages will be replaced by your summary and only the most recent ones stay. Start with one line that begins with Title: and names the whole task in three to six words. Then write what you need to continue the work without the older ones, as short bullet points under these headings, in this order: ## Goal, ## User requests (the user's own words for each request and instruction, quoted), ## Next, ## Open problems, ## Decisions (with reasons), ## Errors and fixes, ## Done (files changed and why, with exact paths). Keep the whole summary under 450 words. Do not call tools or continue the task: write only the summary now, in plain text.";
 /// Facts from the note step are three labeled lines of up to 160 characters.
 const REMEMBER_MAX_TOKENS: u32 = 160;
 const IMAGE_HELPER: &str = "You describe images for another AI model that cannot see them. Report only what the image shows.";
@@ -253,6 +254,10 @@ const SUMMARY_MAX_TOKENS_LOCAL: u32 = 700;
 const SUMMARY_MAX_TOKENS_HOSTED: u32 = 1500;
 /// Share of the context the newest messages keep when older ones are summarized.
 const KEEP_SHARE: f64 = 0.35;
+/// Share they keep after a finished task, whose details the wiki step just wrote down.
+const AFTER_TASK_KEEP_SHARE: f64 = 0.12;
+/// Times a run continues by itself after a wiki step and summary, so a model that always says work remains still stops.
+const MAX_AUTO_CONTINUES: usize = 8;
 /// Characters per token when estimating, set low so the estimate errs toward summarizing early.
 const CHARS_PER_TOKEN: f64 = 3.2;
 const MAX_RETRIES: u32 = 3;
@@ -270,8 +275,29 @@ const RESUME_WRITE: &str = "A file you were writing when it stopped was saved up
 /// Added to RESUME when the last reply was stopped before it called a tool.
 const RESUME_CUT: &str = "Your last reply above was cut off partway, so its reasoning and text end where it stopped. Pick up from there.";
 /// Attached to the first message after the user pressed Stop, which otherwise only shows a reply cut short.
-/// Instructions for the Update notes button. `{notes}` is the notes folder.
-const NOTES_UPDATE: &str = "<notes_update>Update the project notes from this whole conversation, then stop. Read {notes}/Features.md first if it exists. Keep it in this form: a # Features heading, a ## Done section, and a ## To do section, with one line per feature written as - **Short name**: one sentence about what it does or what it still needs. Add every feature this conversation finished to Done, and every feature it planned, started, or left unfinished to To do. Move an item from To do to Done when it is finished instead of listing it twice, and keep the items from earlier conversations. Link a feature to its topic page with [[Topic]] when one exists. Then add each decision, convention, or known problem a later conversation needs to the topic page it belongs to, or to Decisions.md, Conventions.md, or Problems.md in {notes}/. Use edit for small changes and write for new files, change only files in {notes}/, and reply with a short list of what you changed.</notes_update>";
+/// How the model writes the project wiki, for the Update notes button and before a summary. `{notes}` is the notes folder.
+const WIKI_UPDATE: &str = "Record what this conversation did in the project wiki in {notes}/, which later conversations read instead of this conversation, then stop. Read {notes}/Home.md first if it exists, and add to the pages it lists instead of making new pages with similar names; if there are no notes yet, start them. For each part of the project this conversation worked on, keep its page current: what the part does, its files and main functions with exact paths, how it connects to other parts through [[Page name]] links, decisions with their reasons, and known problems. Make a page for a part that has none, and link it from a related page. Keep {notes}/Features.md in this form: a # Features heading, a ## Done section, and a ## To do section, with one line per feature written as - **Short name**: one sentence, linked to its page with [[Short name]]. Add every feature this conversation finished to Done and every feature it planned, started, or left unfinished to To do, and move an item to Done when it is finished instead of listing it twice. Use edit to add or change lines, and write only for new pages: do not rewrite or shorten a page, and leave a page marked reviewed: true as it is. Change only files in {notes}/, and reply with a short list of the pages you changed.";
+/// Starts the wiki instructions when older messages are summarized after them.
+const WIKI_BEFORE_SUMMARY: &str = "The conversation is long, so Scoobert summarizes its older messages next, and details that are not in the wiki will be lost.";
+/// Ends the wiki instructions before a summary, so Scoobert knows whether to continue the work after it.
+const WIKI_REMAINING: &str = "End your reply with one line that starts with Remaining: and then either none, when the user's request is finished or needs the user's answer, or the next step of it in one sentence.";
+
+/// Marks the wiki step Scoobert adds after a task, which the task's record looks past.
+const WIKI_TAG: &str = "wiki_before_summary";
+
+/// The wiki instructions, said as Scoobert's own, with the reason when a summary follows.
+fn wiki_instructions(folder: &str, before_summary: bool) -> String {
+    let body = WIKI_UPDATE.replace("{notes}", folder);
+    if before_summary { format!("<{WIKI_TAG}>{WIKI_BEFORE_SUMMARY} {body} {WIKI_REMAINING}</{WIKI_TAG}>") } else { format!("<wiki_update>{body}</wiki_update>") }
+}
+
+/// The next step the wiki step's reply names on its Remaining: line, or None when nothing remains or the line is missing.
+fn remaining_work(reply: &str) -> Option<String> {
+    let line = reply.lines().rev().map(|l| l.trim().trim_start_matches(['*', '-', ' ']).trim()).find(|l| l.to_lowercase().starts_with("remaining"))?;
+    let next = line.split_once(':')?.1.trim().trim_matches(['*', '.', ' ']).trim();
+    let none = ["none", "nothing", "no", "n/a", "done", "finished"];
+    (!next.is_empty() && !none.contains(&next.to_lowercase().as_str())).then(|| crate::util::clip(next, 300))
+}
 /// The planning half of the Plan first option, which keeps the plan in notes that later conversations and summaries
 /// can read. `{notes}` is the notes folder.
 const PLAN: &str = "Before you write any code, plan this project in its notes. Think through the features the request needs, including the ones it implies but does not name. Write {notes}/Features.md with a # Features heading, an empty ## Done section, and a ## To do section with one line per feature, written as - **Short name**: one sentence about what it does, linked to its page as [[Short name]]. For each feature that needs more than a few lines of code, write {notes}/Short name.md with what it does, the files it will add or change, how it connects to other features through [[links]], and how to check that it works. Put decisions that affect the whole project in {notes}/Decisions.md, with the reason for each. Keep each page short, since you will read them again later instead of the whole conversation.";
@@ -952,7 +978,7 @@ impl Host {
     /// ones still to do on the Features page, and other lasting facts on their topic pages.
     pub fn update_notes(self: &Arc<Self>, id: &str) -> anyhow::Result<()> {
         let folder = self.settings().notes_folder;
-        self.start(id, tr("Update the notes from this conversation.").into(), Vec::new(), false, Some(NOTES_UPDATE.replace("{notes}", &folder)), true)
+        self.start(id, tr("Update the notes from this conversation.").into(), Vec::new(), false, Some(wiki_instructions(&folder, false)), true)
     }
 
     /// Starts a task. `instructions` go with the message for the model only. `notes_written` skips the note step
@@ -1111,7 +1137,50 @@ impl Host {
             *live.cache_cancel.lock().unwrap() = None;
             prepared?;
         }
-        self.steps(live, id, &target, &ep, continuing, cancel).await
+        // Read once, since the wiki step sets it to skip the note step after the task.
+        let notes_task = live.notes_update.load(Ordering::SeqCst);
+        self.steps(live, id, &target, &ep, continuing, cancel).await?;
+        let mut continues = 0;
+        while let Some(next) = self.wiki_then_compact(live, id, &target, &ep, notes_task, cancel).await? {
+            if continues == MAX_AUTO_CONTINUES {
+                break;
+            }
+            continues += 1;
+            let folder = self.settings().notes_folder;
+            let context = prompt::system_block(&format!(
+                "<continue>Older messages were summarized, and the wiki in {folder}/ holds what was done. Continue the user's request from where it stands. What remains, as you wrote it: {next}. Read the notes pages you need before you change related code.</continue>"
+            ));
+            let user = Message::User(UserMessage { text: tr("Continue the work after the summary.").into(), context, time: now_millis(), ..Default::default() });
+            live.conv.lock().unwrap().push(user.clone())?;
+            self.emit(Event::Message { conv: id.to_string(), message: user });
+            self.steps(live, id, &target, &ep, false, cancel).await?;
+        }
+        Ok(())
+    }
+
+    /// After a task that leaves the conversation past the user's start share, the model records its work in the wiki and older messages are summarized, so the next message starts with room. Returns what the model said remains of the user's request, if anything.
+    async fn wiki_then_compact(self: &Arc<Self>, live: &Arc<Live>, id: &str, target: &Target, ep: &Endpoint, notes_task: bool, cancel: &CancellationToken) -> anyhow::Result<Option<String>> {
+        let s = self.settings();
+        if s.compact_start == 0 || s.compact_start >= s.compact_limit || !self.past_share(live, target, s.compact_start) {
+            return Ok(None);
+        }
+        // A task that only wrote the notes, such as Update notes, needs no second pass, and nothing of it remains.
+        if notes_task {
+            self.compact(live, id, target, ep, true, AFTER_TASK_KEEP_SHARE, cancel).await?;
+            return Ok(None);
+        }
+        live.notes_update.store(true, Ordering::SeqCst);
+        let text = tr("Record this work in the project wiki before older messages are summarized.").to_string();
+        let user = Message::User(UserMessage { text, context: prompt::system_block(&wiki_instructions(&s.notes_folder, true)), time: now_millis(), ..Default::default() });
+        live.conv.lock().unwrap().push(user.clone())?;
+        self.emit(Event::Message { conv: id.to_string(), message: user });
+        self.steps(live, id, target, ep, false, cancel).await?;
+        let reply = live.conv.lock().unwrap().messages.iter().rev().find_map(|m| match m {
+            Message::Assistant(a) => Some(a.text.clone()),
+            _ => None,
+        });
+        self.compact(live, id, target, ep, true, AFTER_TASK_KEEP_SHARE, cancel).await?;
+        Ok(reply.as_deref().and_then(remaining_work))
     }
 
     /// Adds the user's message, with the notes that match it and what the model needs to know about the last run.
@@ -1206,8 +1275,8 @@ impl Host {
                 continuing = false;
             }
             let len = live.conv.lock().unwrap().messages.len();
-            if compacted_at != Some(len) && self.too_long(live, &target) {
-                self.compact(live, id, &target, &ep, true, cancel).await?;
+            if compacted_at != Some(len) && (self.too_long(live, &target) || self.past_share(live, &target, self.settings().compact_limit)) {
+                self.compact(live, id, &target, &ep, true, KEEP_SHARE, cancel).await?;
                 compacted_at = Some(len);
             }
             // A read after a summary goes in saved steps, so closing Scoobert partway does not start it over. A long
@@ -1286,7 +1355,7 @@ impl Host {
                 if loops == 2 && compacted_at != Some(len) {
                     let note = tr("The reply kept repeating itself, so Scoobert summarizes the conversation and asks again.");
                     self.emit(Event::Activity { conv: id.into(), text: Some(note.into()) });
-                    self.compact(live, id, &target, &ep, true, cancel).await?;
+                    self.compact(live, id, &target, &ep, true, KEEP_SHARE, cancel).await?;
                     compacted_at = Some(live.conv.lock().unwrap().messages.len());
                 } else {
                     let note = tr("The reply started repeating itself, so Scoobert asks again.");
@@ -1351,7 +1420,7 @@ impl Host {
                 Err(err) if !compacted_for_error && compacted_at != Some(len) && context_overflow(&format!("{err:#}")) => {
                     // The estimate was short; summarize now and send the request again.
                     compacted_for_error = true;
-                    self.compact(live, id, &target, &ep, false, cancel).await?;
+                    self.compact(live, id, &target, &ep, false, KEEP_SHARE, cancel).await?;
                     compacted_at = Some(len);
                     continuing = continued;
                     continue;
@@ -1589,6 +1658,11 @@ impl Host {
         self.prompt_tokens(live) + reserve > ctx
     }
 
+    /// Whether the next request fills at least `percent` of the context; 0 never does.
+    fn past_share(&self, live: &Live, target: &Target, percent: u8) -> bool {
+        percent > 0 && self.prompt_tokens(live) * 100 >= self.context_window(target) * percent.min(100) as u64
+    }
+
     /// What the context meter shows: the size of the next request, which includes files read since the last reply.
     /// An empty conversation shows nothing yet.
     fn context_used(&self, live: &Live) -> u64 {
@@ -1618,23 +1692,55 @@ impl Host {
     /// `extend` asks with the whole conversation, which a local model has cached, so only the question is read.
     /// It is false after the server rejected the conversation as too long, when only the older part fits. A failed
     /// attempt is tried again with only the older part, so a long task does not stop for the user.
-    async fn compact(self: &Arc<Self>, live: &Arc<Live>, id: &str, target: &Target, ep: &Endpoint, extend: bool, cancel: &CancellationToken) -> anyhow::Result<()> {
+    async fn compact(self: &Arc<Self>, live: &Arc<Live>, id: &str, target: &Target, ep: &Endpoint, extend: bool, keep: f64, cancel: &CancellationToken) -> anyhow::Result<()> {
         // A tool result can fill the context after the reply, leaving no room for the summary after the whole
         // conversation.
         let extend = extend && self.prompt_tokens(live) + summary_room(ep.local) <= self.context_window(target);
-        match self.compact_once(live, id, target, ep, extend, cancel).await {
+        match self.compact_once(live, id, target, ep, extend, keep, cancel).await {
             Err(err) if !is_cancelled(&err) => {
                 eprintln!("[summary] {err:#}");
-                self.compact_once(live, id, target, ep, false, cancel).await
+                match self.compact_once(live, id, target, ep, false, keep, cancel).await {
+                    // Two failed summaries would stop the task, so Scoobert writes a plainer one itself.
+                    Err(err) if !is_cancelled(&err) => {
+                        eprintln!("[summary] {err:#}");
+                        self.fallback_compact(live, id, target, keep).map_err(|_| err)
+                    }
+                    done => done,
+                }
             }
             done => done,
         }
     }
 
-    async fn compact_once(self: &Arc<Self>, live: &Arc<Live>, id: &str, target: &Target, ep: &Endpoint, extend: bool, cancel: &CancellationToken) -> anyhow::Result<()> {
+    /// A summary Scoobert writes without the model: the user's requests, where to read what was done, and the files changed.
+    fn fallback_compact(&self, live: &Live, id: &str, target: &Target, keep: f64) -> anyhow::Result<()> {
         let conv = live.conv.lock().unwrap().clone();
         let start = conv.compaction.as_ref().map(|c| c.kept_from).unwrap_or(0);
-        let keep_chars = (self.context_window(target) as f64 * KEEP_SHARE * CHARS_PER_TOKEN) as usize;
+        let keep_chars = (self.context_window(target) as f64 * keep * CHARS_PER_TOKEN) as usize;
+        let kept_from = kept_from(&conv.messages, start, keep_chars).context("the last message is too long to keep")?;
+        let folder = self.settings().notes_folder;
+        let requests: Vec<String> = conv.messages[..kept_from]
+            .iter()
+            .filter_map(|m| match m {
+                Message::User(u) if !u.text.trim().is_empty() && !u.context.contains(&format!("<{WIKI_TAG}>")) => Some(format!("- \"{}\"", crate::util::clip(&u.text.split_whitespace().collect::<Vec<_>>().join(" "), 300))),
+                _ => None,
+            })
+            .collect();
+        let mut summary = String::from("## Goal\n\n- Continue the user's latest request below.\n\n## User requests\n\n");
+        summary.push_str(&requests[requests.len().saturating_sub(5)..].join("\n"));
+        if let Some(previous) = &conv.compaction {
+            summary.push_str(&format!("\n\n## Earlier summary\n\n{}", previous.summary.trim()));
+        }
+        summary.push_str(&format!(
+            "\n\n## Next\n\n- The model could not summarize the older messages, so this summary only lists them. Read {folder}/Home.md and {folder}/Features.md for what was done, and check the files below before you continue."
+        ));
+        self.finish_compaction(live, id, target, &conv, kept_from, None, summary)
+    }
+
+    async fn compact_once(self: &Arc<Self>, live: &Arc<Live>, id: &str, target: &Target, ep: &Endpoint, extend: bool, keep: f64, cancel: &CancellationToken) -> anyhow::Result<()> {
+        let conv = live.conv.lock().unwrap().clone();
+        let start = conv.compaction.as_ref().map(|c| c.kept_from).unwrap_or(0);
+        let keep_chars = (self.context_window(target) as f64 * keep * CHARS_PER_TOKEN) as usize;
         let Some(kept_from) = kept_from(&conv.messages, start, keep_chars) else {
             bail!(trf("The last message is too long for {model}'s context. Start a new conversation, or pick a model with a larger context in Settings.", &[("model", &ep.model)]));
         };
@@ -1642,7 +1748,7 @@ impl Host {
         // The view starts with the previous summary when there is one, and maps conversation indexes after it.
         let offset = if conv.compaction.is_some() { 1 } else { 0 };
         let mut messages: Vec<Message> = if extend { view } else { view[..offset + (kept_from - start)].to_vec() };
-        let question = in_language(SUMMARY_PROMPT, "Write the summary in {language}, and keep the Title: label in English.", &self.settings());
+        let question = in_language(SUMMARY_PROMPT, "Write the summary in {language}, and keep the Title: label and the ## headings in English.", &self.settings());
         messages.push(Message::User(UserMessage { text: prompt::system_block(&question), ..Default::default() }));
         let tools = self.tool_specs(live);
         let (thinking, thinking_budget) = side_thinking(ep, live);
@@ -1679,6 +1785,8 @@ impl Host {
                 .await;
                 match reply {
                     Ok(r) if r.stop == StopReason::Aborted => Err(crate::util::Cancelled.into()),
+                    // A small model told to summarize can carry on with the task instead, and its tool call is no summary.
+                    Ok(r) if !r.tool_calls.is_empty() => Err(anyhow::anyhow!("The model called a tool instead of writing the summary.")),
                     Ok(r) if r.text.trim().is_empty() => Err(anyhow::anyhow!("The model could not summarize the conversation. {}", r.error.unwrap_or_default())),
                     Ok(r) if r.stop == StopReason::Error => Err(anyhow::anyhow!("The summary stopped partway. {}", r.error.unwrap_or_default())),
                     Ok(r) => Ok(r.stop == StopReason::Length),
@@ -1701,8 +1809,18 @@ impl Host {
         if truncated && let Some(end) = written.trim_end().rfind('\n') {
             written.truncate(end);
         }
-        let (named, mut summary) = memory::split_title(written.trim());
+        if let Some(problem) = summary_problem(&written) {
+            bail!(problem);
+        }
+        let (named, summary) = memory::split_title(written.trim());
+        self.finish_compaction(live, id, target, &conv, kept_from, named, summary)
+    }
+
+    /// Replaces the messages before `kept_from` with `summary`, adding the files changed so far from Scoobert's own record, and saves the summary in the notes.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_compaction(&self, live: &Live, id: &str, target: &Target, conv: &Conversation, kept_from: usize, named: Option<String>, mut summary: String) -> anyhow::Result<()> {
         let folder = self.settings().notes_folder;
+        summary.push_str(&changed_record(conv, &folder, &conv.messages[..kept_from.min(conv.messages.len())]));
         let vault = crate::notes::Vault::new(conv.cwd.join(&folder));
         // The model's name for the task, else the conversation's title, since the first message can be a paragraph.
         let title = named.clone().or(conv.title.clone()).unwrap_or_else(|| conversation::quick_title(&conv.display_title()));
@@ -1792,6 +1910,8 @@ impl Host {
         if call.name == "new_project" {
             return self.start_project(live, id, call, cancel).await;
         }
+        let fixed = self.without_project_folder(live, cwd, call);
+        let call = fixed.as_ref().map_or(call, |(c, _)| c);
         match self.approve(live, id, cwd, call, cancel).await {
             Verdict::Deny(reason) => return make(reason, true, None),
             Verdict::Always => {
@@ -1808,6 +1928,8 @@ impl Host {
             max_output: self.max_tool_output(live),
             notes: Some(cwd.join(&self.settings().notes_folder)),
             web: self.settings().web_access,
+            search_server: self.settings().searxng_url.clone(),
+            search_contact: self.settings().search_contact.clone(),
             checkpoints: Some(checkpoint_dir(id)),
             jobs: Some(live.jobs.clone()),
             browser: Some(live.browser.clone()),
@@ -1820,10 +1942,44 @@ impl Host {
             self.emit(Event::NotesChanged { cwd: cwd.to_path_buf() });
         }
         let mut result = make(outcome.output, outcome.is_error, outcome.diff);
+        if let Some((_, notes_only)) = &fixed
+            && let Some(name) = cwd.file_name()
+        {
+            let name = name.to_string_lossy();
+            let note = if *notes_only {
+                let folder = self.settings().notes_folder;
+                format!("The project's notes are in {folder}/ inside the {name} folder, so Scoobert dropped {name}/ from the start of the path. Give note paths as {folder}/Page.md.")
+            } else {
+                format!("Commands already run in the {name} folder, so Scoobert dropped {name}/ from the start of the path. Leave it out of later paths.")
+            };
+            result.output = format!("{note}\n{}", result.output);
+        }
         if let Some(image) = outcome.image {
             self.add_screenshot(live, id, call, &mut result, image, cancel).await;
         }
         result
+    }
+
+    /// A copy of a file tool's call without a first folder that repeats the project's name, with whether every path it fixed is a note, or None when its paths are fine.
+    fn without_project_folder(&self, live: &Live, cwd: &Path, call: &ToolCall) -> Option<(ToolCall, bool)> {
+        if !tools::changes_files(&call.name) && call.name != "read" {
+            return None;
+        }
+        let name = cwd.file_name()?.to_str()?;
+        // A real folder of that name inside the project, such as a Python package named after it, keeps its paths unless they are notes.
+        let free = !cwd.join(name).exists() && live.conv.lock().unwrap().messages.iter().any(|m| matches!(m, Message::Tool(t) if t.name == "new_project" && !t.is_error));
+        let notes = self.settings().notes_folder;
+        let mut fixed = call.clone();
+        let args = fixed.arguments.as_object_mut()?;
+        let (mut changed, mut all_notes) = (false, true);
+        for key in ["path", "file_path", "filePath", "file", "note", "from", "source", "draft"] {
+            if let Some((rest, note)) = args.get(key).and_then(Value::as_str).and_then(|p| project_relative(p, name, &notes, free)) {
+                args.insert(key.into(), rest.into());
+                changed = true;
+                all_notes &= note;
+            }
+        }
+        changed.then_some((fixed, all_notes))
     }
 
     /// Gives a screenshot to a model that can see images, and has another model describe it for one that cannot.
@@ -2531,6 +2687,7 @@ impl Host {
         if tokio::time::timeout(std::time::Duration::from_secs(4), self.llama.stop()).await.is_err() {
             self.llama.kill_now();
         }
+        searxng::stop().await;
     }
 }
 
@@ -2549,9 +2706,15 @@ fn last_rating(c: &Conversation, good: bool) -> Option<crate::llama::learn::Rati
 
 /// Describes the run that just ended when it finished normally and changed files outside the notes folder.
 fn finished_task(conv: &Conversation, notes_folder: &str, related: Vec<String>) -> Option<prompt::FinishedTask> {
-    let start = conv.messages.iter().rposition(|m| matches!(m, Message::User(_)))?;
+    // A wiki step after the task is Scoobert's, so the task is the request before it.
+    let wiki = |m: &Message| matches!(m, Message::User(u) if u.context.contains(&format!("<{WIKI_TAG}>")));
+    let end = match conv.messages.iter().rposition(|m| matches!(m, Message::User(_))) {
+        Some(i) if wiki(&conv.messages[i]) && conv.messages[..i].iter().any(|m| matches!(m, Message::User(_))) => i,
+        _ => conv.messages.len(),
+    };
+    let start = conv.messages[..end].iter().rposition(|m| matches!(m, Message::User(_)))?;
     let Message::User(request) = &conv.messages[start] else { return None };
-    let run = &conv.messages[start + 1..];
+    let run = &conv.messages[start + 1..end];
     let last = run.iter().rev().find_map(|m| match m {
         Message::Assistant(a) => Some(a),
         _ => None,
@@ -2559,25 +2722,7 @@ fn finished_task(conv: &Conversation, notes_folder: &str, related: Vec<String>) 
     if last.stop != StopReason::Stop {
         return None;
     }
-    let notes_dir = real_path(&conv.cwd.join(notes_folder));
-    let mut changed: Vec<String> = Vec::new();
-    for m in run {
-        let Message::Assistant(a) = m else { continue };
-        for c in &a.tool_calls {
-            if !tools::changes_files(&c.name) {
-                continue;
-            }
-            let Some(path) = tools::target_path(&conv.cwd, c, Some(&conv.cwd.join(notes_folder))) else { continue };
-            let real = real_path(&path);
-            if real.starts_with(&notes_dir) {
-                continue;
-            }
-            let shown = real.strip_prefix(real_path(&conv.cwd)).map(crate::paths::display).unwrap_or_else(|_| crate::paths::display(&path));
-            if !changed.contains(&shown) {
-                changed.push(shown);
-            }
-        }
-    }
+    let (changed, _) = changed_files(conv, notes_folder, run);
     if changed.is_empty() {
         return None;
     }
@@ -2686,6 +2831,75 @@ fn side_thinking(ep: &Endpoint, live: &Live) -> (Thinking, Option<u32>) {
 fn summary_room(local: bool) -> u64 {
     let summary = if local { SUMMARY_MAX_TOKENS_LOCAL } else { SUMMARY_MAX_TOKENS_HOSTED };
     (SUMMARY_PROMPT.len() as f64 / CHARS_PER_TOKEN) as u64 + (summary + SIDE_THINKING_TOKENS) as u64 + 256
+}
+
+/// Why a summary the model wrote cannot replace the older messages, or None when it can.
+fn summary_problem(text: &str) -> Option<&'static str> {
+    let headings: Vec<String> = text.lines().filter(|l| l.trim_start().starts_with("##")).map(|l| l.trim_start_matches('#').trim().to_lowercase()).collect();
+    if !headings.iter().any(|h| h.starts_with("goal")) || !headings.iter().any(|h| h.starts_with("next")) {
+        return Some("The summary had no Goal or Next section.");
+    }
+    if PhraseLoop::default().push(text) {
+        return Some("The summary kept repeating itself.");
+    }
+    None
+}
+
+/// The files and notes pages the tool calls in `messages` changed, from Scoobert's own record rather than the model's memory.
+fn changed_files(conv: &Conversation, notes_folder: &str, messages: &[Message]) -> (Vec<String>, Vec<String>) {
+    let notes_dir = real_path(&conv.cwd.join(notes_folder));
+    let (mut files, mut notes) = (Vec::new(), Vec::new());
+    for m in messages {
+        let Message::Assistant(a) = m else { continue };
+        for c in a.tool_calls.iter().filter(|c| tools::changes_files(&c.name)) {
+            let Some(path) = tools::target_path(&conv.cwd, c, Some(&conv.cwd.join(notes_folder))) else { continue };
+            let real = real_path(&path);
+            let (list, shown) = match real.strip_prefix(&notes_dir) {
+                Ok(rel) => (&mut notes, rel.with_extension("").to_string_lossy().into_owned()),
+                Err(_) => (&mut files, real.strip_prefix(real_path(&conv.cwd)).map(crate::paths::display).unwrap_or_else(|_| crate::paths::display(&path))),
+            };
+            if !list.contains(&shown) {
+                list.push(shown);
+            }
+        }
+    }
+    (files, notes)
+}
+
+/// The summary's closing record of the files and notes pages changed so far, or nothing when none were.
+fn changed_record(conv: &Conversation, notes_folder: &str, messages: &[Message]) -> String {
+    const SHOWN: usize = 40;
+    let (files, notes) = changed_files(conv, notes_folder, messages);
+    let mut out = String::new();
+    if !files.is_empty() {
+        let recent: Vec<String> = files[files.len().saturating_sub(SHOWN)..].iter().map(|f| format!("`{f}`")).collect();
+        out.push_str(&format!("\n\n## Files changed so far\n\n{}", recent.join(", ")));
+    }
+    if !notes.is_empty() {
+        let pages: Vec<String> = notes[notes.len().saturating_sub(SHOWN)..].iter().map(|n| format!("[[{n}]]")).collect();
+        out.push_str(&format!("\n\n## Notes pages written\n\n{}", pages.join(", ")));
+    }
+    out
+}
+
+/// A path that starts with the project folder's own name, made relative to the project: always for a note, since notes belong in the project's notes folder, and otherwise only when `free`. Also says whether it is a note.
+fn project_relative(path: &str, name: &str, notes: &str, free: bool) -> Option<(String, bool)> {
+    let rest = drop_project_folder(path, name)?;
+    let folder = notes.trim_matches(['/', '\\']);
+    let prefix = format!("{}/", folder.to_lowercase());
+    let unified = rest.replace('\\', "/");
+    if !folder.is_empty() && unified.to_lowercase().starts_with(&prefix) {
+        // The folder's own spelling, since notes/ and Notes/ are different folders on Linux.
+        return Some((format!("{folder}/{}", &unified[prefix.len()..]), true));
+    }
+    free.then_some((rest, false))
+}
+
+/// The path without a first folder named `name`, which models keep from paths they planned before the project folder existed.
+fn drop_project_folder(path: &str, name: &str) -> Option<String> {
+    let rest = path.strip_prefix("./").unwrap_or(path).strip_prefix(name)?;
+    let rest = rest.strip_prefix('/').or_else(|| rest.strip_prefix('\\'))?;
+    (!rest.is_empty()).then(|| rest.to_string())
 }
 
 /// Where a conversation keeps the previous versions of files the model changed.
@@ -2980,7 +3194,44 @@ fn dunce_canonical(p: &Path) -> PathBuf {
 mod tests {
     use super::conversation::{AssistantMessage, Message, ToolCall, ToolResult, UserMessage};
     use super::conversation::StopReason;
-    use super::{clean_title, kept_from, needs_continue};
+    use super::{clean_title, drop_project_folder, kept_from, needs_continue, project_relative, remaining_work, summary_problem};
+
+    #[test]
+    fn reads_what_remains_from_the_wiki_step() {
+        assert_eq!(remaining_work("Pages changed:\n- Notes/Battle.md\n\nRemaining: Balance the chapter 4 boss so no hit exceeds 35% of max HP.").as_deref(), Some("Balance the chapter 4 boss so no hit exceeds 35% of max HP"));
+        assert_eq!(remaining_work("Pages changed: Battle\n**Remaining:** none"), None);
+        assert_eq!(remaining_work("Remaining: Nothing."), None);
+        assert_eq!(remaining_work("Pages changed: Battle"), None, "no line means stop");
+    }
+
+    #[test]
+    fn a_project_named_notes_path_always_means_the_projects_notes() {
+        assert_eq!(project_relative("hollow-sun/Notes/Battle.md", "hollow-sun", "Notes", false), Some(("Notes/Battle.md".into(), true)));
+        assert_eq!(project_relative("hollow-sun/notes/Battle.md", "hollow-sun", "Notes", false), Some(("Notes/Battle.md".into(), true)));
+        assert_eq!(project_relative("hollow-sun\\Notes\\Daily\\x.md", "hollow-sun", "Notes", false), Some(("Notes/Daily/x.md".into(), true)));
+        assert_eq!(project_relative("hollow-sun/src/game.ts", "hollow-sun", "Notes", false), None, "an inner folder of that name keeps its code paths");
+        assert_eq!(project_relative("hollow-sun/src/game.ts", "hollow-sun", "Notes", true), Some(("src/game.ts".into(), false)));
+        assert_eq!(project_relative("Notes/Battle.md", "hollow-sun", "Notes", false), None);
+    }
+
+    #[test]
+    fn rejects_a_summary_without_its_sections_or_that_loops() {
+        let good = "Title: Battle engine\n## Goal\n- Turn-based battles\n## Next\n- Add status effects\n## Done\n- `src/battle.ts`";
+        assert_eq!(summary_problem(good), None);
+        assert!(summary_problem("Title: Battle engine\nI will now read src/battle.ts and continue.").is_some(), "no sections");
+        assert!(summary_problem("## Goal\n- Battles\n## Done\n- x").is_some(), "no Next");
+        assert!(summary_problem(&format!("## Goal\n- Battles\n## Next\n{}", "- Add status effects ".repeat(60))).is_some(), "loops");
+    }
+
+    #[test]
+    fn drops_a_first_folder_that_repeats_the_project() {
+        assert_eq!(drop_project_folder("hollow-sun/Notes/Features.md", "hollow-sun").as_deref(), Some("Notes/Features.md"));
+        assert_eq!(drop_project_folder("./hollow-sun/src/game.ts", "hollow-sun").as_deref(), Some("src/game.ts"));
+        assert_eq!(drop_project_folder("hollow-sun\\index.html", "hollow-sun").as_deref(), Some("index.html"));
+        for kept in ["src/game.ts", "hollow-sun", "hollow-sun/", "hollow-sun-2/a.ts", "/home/me/hollow-sun/a.ts"] {
+            assert_eq!(drop_project_folder(kept, "hollow-sun"), None, "{kept}");
+        }
+    }
 
     #[test]
     fn spots_a_reply_that_loops_on_one_phrase() {
